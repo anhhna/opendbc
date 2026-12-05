@@ -169,7 +169,7 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
 
 class TestMazdaEpsSafety(TestMazdaSafety):
   """Every gen1 Mazda EPS, steer-to-zero and legacy firmware alike: MazdaSafetyFlags.EPS_HW selects
-  the 1200-count envelope with the EPS's own 10/10 slew. The numbers are the controller's, so the
+  the 1320-count envelope with the EPS's own 10/10 slew. The numbers are the controller's, so the
   panda is proven against exactly what the car side runs."""
 
   SAFETY_PARAM = MazdaSafetyFlags.EPS_HW

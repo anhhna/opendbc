@@ -7,7 +7,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
-from opendbc.car.mazda.eps_model import ceiling_request_lookup
+from opendbc.car.mazda.eps_model import SLEW_COUNTS_PER_S, ceiling_lookup, small_signal_gain
 from opendbc.car.vin import Vin, is_valid_vin
 
 Ecu = CarParams.Ecu
@@ -16,24 +16,33 @@ Ecu = CarParams.Ecu
 # Steer torque limits
 
 class CarControllerParams:
-  # The measured EPS envelope, mazda.h's MAZDA_EPS_HW_STEERING_LIMITS: the panda's safety tests take
-  # their numbers from here. Evidence for every constant below: the Constants tables in
-  # docs/zoompilot/mazda-lateral.md and mazda-longitudinal.md.
-  EPS_STEER_MAX = 1200            # theoretical max_steer 2047
-  STEER_DELTA_UP = 10             # torque increase per refresh: the EPS's own slew is 933 counts/s
-  STEER_DELTA_DOWN = 10           # torque decrease per refresh
+  # The controller commands delivered torque (eps_model.py): actuators.torque x STEER_MAX is the
+  # LKAS_EFFECTIVE it wants, and the carcontroller inverts the EPS's map into the 0x243 request.
+  # Evidence for every constant: the Constants tables in docs/zoompilot/mazda-lateral.md.
+  STEER_MAX = 1200                # delivered counts per unit torque: the scale every tune is on
+  # The request envelope, mazda.h's MAZDA_EPS_HW_STEERING_LIMITS: the panda's safety tests take
+  # their numbers from here.
+  EPS_STEER_MAX = 1320            # the map's plateau below 40 km/h; theoretical max_steer 2047
+  STEER_DELTA_UP = 10             # request increase per refresh
+  STEER_DELTA_DOWN = 10           # request decrease per refresh
   STEER_DRIVER_ALLOWANCE = 15     # allowed driver torque before start limiting
   STEER_DRIVER_MULTIPLIER = 15    # weight driver torque, tuned for the 2022 EPS
   STEER_DRIVER_FACTOR = 1         # from dbc
+  # The EPS's own slew on delivered torque, per refresh: the command never leads what it applies.
+  EPS_SLEW = SLEW_COUNTS_PER_S * DT_CTRL
   # The share of the command given up to a driver pushing against it, the same at every speed.
-  # The headroom above is on the 1200 rail, so it never reached the 620 highway ceiling.
   STEER_OVERRIDE_BP = [STEER_DRIVER_ALLOWANCE, 50]  # opposing driver torque, counts
   STEER_OVERRIDE_V = [1., 0.]                       # fraction of the command kept
   STEER_STEP = 1  # 100 Hz
-  # Upstream's STEER_MAX, the scale params.toml's tunes, NNLC models and the manual torque override
-  # use: latAccelFactor x TUNE_SCALE, friction / TUNE_SCALE.
+  # params.toml's tunes and the manual torque override are on upstream's STEER_MAX in request
+  # counts. TUNE_STEER_MAX requested is gain x that delivered, the map's gain from 50 km/h (0.94)
+  # where those single-number tunes are fitted; the speed-dep seeds carry the rest of the range.
   TUNE_STEER_MAX = 800
-  TUNE_SCALE = EPS_STEER_MAX / TUNE_STEER_MAX
+  TUNE_SCALE = STEER_MAX / (TUNE_STEER_MAX * small_signal_gain(100.))
+  # The delivered ceiling by speed: the map's plateau, then the speed limit (1117 counts to 30 km/h,
+  # 995 at 40, 622 from 50). controlsd sees saturation there. Legacy firmware shares the tune and
+  # adds only the 45 kph floor.
+  EPS_CEILING_LOOKUP = ceiling_lookup()
 
   ACCEL_MAX = 2.0   # m/s2
   ACCEL_MIN = -3.5  # m/s2
@@ -91,16 +100,6 @@ class CarControllerParams:
     # Use a sample window and margin to stay inside panda's fresher driver-torque envelope.
     self.STEER_DRIVER_SAMPLES = 10
     self.STEER_DRIVER_MARGIN = 2
-
-    # One scale at every speed keeps the learned torque parameters in one unit (docs/zoompilot/lateral-tune.md).
-    self.STEER_MAX = self.EPS_STEER_MAX
-    # Clamp the request where the EPS stops delivering more, so controlsd sees saturation there and
-    # no command sits in counts the EPS ignores. From the firmware's map and speed limit
-    # (eps_model.py), which reproduces LKAS_EFFECTIVE to 4 counts rms over 507k active frames; legacy
-    # firmware shares the tune and only adds the 45 kph floor. The carcontroller indexes it by
-    # ENGINE_DATA speed, the EPS's own; the rail consumers (torque controller, UI bar) by vEgo, at
-    # most ~10 counts apart inside the 40-50 km/h blend.
-    self.EPS_CEILING_LOOKUP = ceiling_request_lookup(self.STEER_MAX)
 
     if CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # Stop commanding after sustained zero delivery to avoid a camera steering fault. Use

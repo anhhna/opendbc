@@ -19,6 +19,8 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.mazda.tests.conftest import CAM_LKAS, LongCtrlState, car_controller, car_params, controller_params, eps_fw, frame, \
   mazda_car_state, parse_frame, step
+from opendbc.car.mazda import eps_model
+from opendbc.car.mazda.tests.eps_sim import EpsModel
 from opendbc.car.mazda.values import CAR, CarControllerParams, MazdaSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -87,18 +89,18 @@ class TestCarControllerParams:
     # only meaningful if it sits at or below the scale at every speed.
     assert 0 < min(params.EPS_CEILING_LOOKUP[1]) and max(params.EPS_CEILING_LOOKUP[1]) <= params.STEER_MAX
 
-  def test_eps_ceiling_is_monotone_and_matches_the_firmware(self):
+  def test_eps_ceiling_is_the_firmwares_delivered_ceiling(self):
     params = cx5_2022_params()
-    # The request where the firmware's map (plateau 1152 below 40 km/h) and speed limit (622
-    # counts from 50 km/h) stop giving more: 1320 below 30 km/h, capped by the scale, and 629
-    # from 50 km/h. The old measured table clamped the delivered ceiling, up to 220 counts high
-    # through 36-50 km/h. eps_model.py reproduces LKAS_EFFECTIVE to 4 counts rms.
+    # The map's plateau (1117 counts) to 30 km/h, then the speed limit: 995 at 40, 622 from 50.
+    # Measured on the car before the firmware was read: 1148 low (this plus the friction term on
+    # a rising request), 620 from 32.5 mph. eps_model.py reproduces LKAS_EFFECTIVE to 4 counts rms.
     bp, vals = params.EPS_CEILING_LOOKUP
     assert list(vals) == sorted(vals, reverse=True), "ceiling must fall monotonically with speed"
-    assert np.interp(5.0, bp, vals) == params.STEER_MAX
-    assert np.interp(40 * CV.KPH_TO_MS, bp, vals) == 778
-    assert np.interp(50 * CV.KPH_TO_MS, bp, vals) == 629
-    assert np.interp(35.0, bp, vals) == 629
+    assert np.interp(5.0, bp, vals) == pytest.approx(1117, abs=1)
+    assert np.interp(40 * CV.KPH_TO_MS, bp, vals) == pytest.approx(995, abs=1)
+    assert np.interp(50 * CV.KPH_TO_MS, bp, vals) == pytest.approx(622, abs=1)
+    assert np.interp(35.0, bp, vals) == pytest.approx(622, abs=1)
+    assert max(vals) <= params.STEER_MAX
 
   def test_steer_delta_matches_the_eps_rate_limit_at_this_steer_step(self):
     params = cx5_2022_params()
@@ -131,7 +133,6 @@ class TestCarControllerParams:
     params = params()
     assert params.STEER_DELTA_UP == CarControllerParams.STEER_DELTA_UP
     assert params.STEER_DELTA_DOWN == CarControllerParams.STEER_DELTA_DOWN
-    assert params.STEER_MAX == CarControllerParams.EPS_STEER_MAX
     assert params.STEER_DRIVER_MULTIPLIER == CarControllerParams.STEER_DRIVER_MULTIPLIER
     assert params.STEER_DRIVER_ALLOWANCE == CarControllerParams.STEER_DRIVER_ALLOWANCE
 
@@ -309,7 +310,7 @@ class TestRejectionRecovery:
     # 6-sample window sees at once while the controller's sample runs 8 frames stale (the route
     # 00000148 staleness); then both agree again. With the panda's own report the controller
     # restarts from zero as soon as it arrives.
-    frames = [0] * 60 + [-100] * 12 + [0] * 120
+    frames = [0] * 60 + [-100] * 12 + [0] * 220
     accepted, longest = self.controller_loop(Panda(), frames, self.stale_driver_sample, report_delay)
     assert longest > 0, "the stale sample must reject at least one frame"
     # the restart lands one report behind the refusal, and each restart is refused again while
@@ -477,15 +478,16 @@ def test_the_first_engage_hold_is_the_steer_to_zero_eps_only(stock_cc, stock_cs)
 class TestTorqueTune:
   @pytest.mark.parametrize("platform", [CAR.MAZDA_CX9_2021, CAR.MAZDA_CX5_2022])
   def test_tune_converted_to_steer_max(self, platform):
-    # params.toml's fit (or the CX-5 2022's own) is on upstream's 800 counts: the same counts per
-    # m/s^2 at 1200
+    # params.toml's fit (or the CX-5 2022's own) is on upstream's 800 requested counts: CarParams
+    # carries it in delivered torque at highway speed, where 800 requested is 0.94 x 800 delivered
     from opendbc.car.interfaces import get_torque_params
     from opendbc.car.mazda.values import TORQUE_TUNES
     toml = get_torque_params()[platform]
     laf, friction = TORQUE_TUNES.get(platform, (toml['LAT_ACCEL_FACTOR'], toml['FRICTION']))
     tune = car_params(platform).lateralTuning.torque
-    assert tune.latAccelFactor == pytest.approx(laf * 1.5, rel=1e-6)
-    assert tune.friction == pytest.approx(friction / 1.5, rel=1e-6)
+    scale = 1200 / (800 * eps_model.small_signal_gain(100.))
+    assert tune.latAccelFactor == pytest.approx(laf * scale, rel=1e-6)
+    assert tune.friction == pytest.approx(friction / scale, rel=1e-6)
 
   @pytest.mark.parametrize("platform", [CAR.MAZDA_CX5_2022, CAR.MAZDA_CX9_2021])
   def test_a_second_configure_does_not_compound(self, platform):
@@ -495,3 +497,106 @@ class TestTorqueTune:
     before = (CP.lateralTuning.torque.latAccelFactor, CP.lateralTuning.torque.friction)
     CarInterface.configure_torque_tune(CP.carFingerprint, CP.lateralTuning)
     assert (CP.lateralTuning.torque.latAccelFactor, CP.lateralTuning.torque.friction) == pytest.approx(before, rel=1e-6)
+
+
+class TestDeliveredTorque:
+  """The controller commands the LKAS_EFFECTIVE it wants (eps_model.py): the carcontroller inverts
+  the EPS's map into the request and reports what the EPS applies for it."""
+
+  LAT = dict(long_active=False, enabled=True, lat_active=True)
+
+  def settle(self, cc, cs, torque, v_ego, frames=400, **kw):
+    for _ in range(frames):
+      actuators, _ = step(cc, cs, torque=torque, v_ego=v_ego, **self.LAT, **kw)
+    return actuators
+
+  @pytest.mark.parametrize("v_ego", [5., 10., 12.5, 20., 30.])
+  def test_the_report_is_the_command_below_the_ceiling(self, stock_cc, stock_cs, v_ego):
+    actuators = self.settle(stock_cc, stock_cs, 0.4, v_ego)
+    assert actuators.torque == pytest.approx(0.4, abs=1e-3)
+    kph = v_ego * CV.MS_TO_KPH
+    assert actuators.torqueOutputCan == round(eps_model.request_for(0.4 * stock_cc.params.STEER_MAX, kph))
+
+  @pytest.mark.parametrize("v_ego", [5., 12.5, 30.])
+  def test_the_report_stops_at_the_ceiling(self, stock_cc, stock_cs, v_ego):
+    actuators = self.settle(stock_cc, stock_cs, 1.0, v_ego)
+    assert actuators.torque * stock_cc.params.STEER_MAX == pytest.approx(eps_model.ceiling(v_ego * CV.MS_TO_KPH), abs=2)
+
+  def test_the_command_moves_at_the_eps_slew(self, stock_cc, stock_cs):
+    self.settle(stock_cc, stock_cs, 0., 25.)
+    reports = [step(stock_cc, stock_cs, torque=0.4, v_ego=25., **self.LAT)[0].torque for _ in range(10)]
+    steps = np.diff([0.] + reports) * stock_cc.params.STEER_MAX
+    assert steps == pytest.approx([stock_cc.params.EPS_SLEW] * 10, abs=0.6)  # the request rounds to counts
+
+  def test_the_fade_in_is_made_up(self, stock_cc, stock_cs):
+    # 1 s into the EPS's 2 s fade-in the report is already the command
+    self.settle(stock_cc, stock_cs, 0.2, 25., frames=50, lkas_blocked=True)
+    for _ in range(100):
+      actuators, _ = step(stock_cc, stock_cs, torque=0.2, v_ego=25., **self.LAT)
+    assert stock_cc.fade.fade == pytest.approx(0.515, abs=0.01)
+    assert actuators.torque == pytest.approx(0.2, abs=1e-3)
+    assert actuators.torqueOutputCan > eps_model.request_for(0.2 * stock_cc.params.STEER_MAX, 90.) * 1.8
+
+  def test_the_fade_out_is_not(self, stock_cc, stock_cs):
+    self.settle(stock_cc, stock_cs, 0.2, 25.)
+    held = stock_cc.apply_torque_last
+    for _ in range(100):
+      actuators, _ = step(stock_cc, stock_cs, torque=0.2, v_ego=25., lkas_blocked=True, **self.LAT)
+    # the request never grows to hold the torque up while the EPS lets go
+    assert abs(stock_cc.apply_torque_last) <= held
+    assert actuators.torque < 0.2 * 0.7
+
+
+class TestClosedLoop:
+  """The carcontroller driving the full dynamic EPS model (eps_sim.py), frame by frame."""
+
+  LAT = dict(long_active=False, enabled=True, lat_active=True)
+
+  def run(self, cc, cs, plan):
+    """plan: (frames, torque, v_ego, lkas_blocked). Returns per frame (wanted, applied, request, report)."""
+    eps, out = EpsModel(), []
+    for frames, torque, v_ego, blocked in plan:
+      for _ in range(frames):
+        actuators, _ = step(cc, cs, torque=torque, v_ego=v_ego, lkas_blocked=blocked, **self.LAT)
+        applied = eps.step(actuators.torqueOutputCan, v_ego * CV.MS_TO_KPH, not blocked, DT_CTRL)
+        out.append((torque * cc.params.STEER_MAX, applied, actuators.torqueOutputCan, actuators.torque * cc.params.STEER_MAX))
+    return np.array(out)
+
+  # 800 at 20 km/h is near the knee (931), the most the boost may ask for, so it comes back slower
+  @pytest.mark.parametrize("v_ego, wanted, frames", [(20 / 3.6, 600, 120), (20 / 3.6, 800, 170), (80 / 3.6, 400, 120)])
+  def test_fade_in_never_overshoots(self, stock_cc, stock_cs, v_ego, wanted, frames):
+    torque = wanted / stock_cc.params.STEER_MAX
+    a = self.run(stock_cc, stock_cs, [(100, torque, v_ego, True), (300, torque, v_ego, False)])[100:]
+    # the friction term (31 counts on a rising request) is the only excess the EPS adds
+    assert a[:, 1].max() <= wanted + 40
+    # and the torque is there in about half the EPS's own 2 s fade-in
+    assert np.argmax(a[:, 1] >= 0.95 * wanted) <= frames
+
+  def test_a_short_block_does_not_collapse_the_request(self, stock_cc, stock_cs):
+    v, torque = 80 / 3.6, 400 / stock_cc.params.STEER_MAX
+    a = self.run(stock_cc, stock_cs, [(400, torque, v, False), (30, torque, v, True), (200, torque, v, False)])
+    held = a[399, 2]
+    assert a[400:430, 2].min() >= held - 1
+    # back to the wanted torque, to the friction term, within 0.5 s of the block clearing
+    assert np.all(a[480:, 1] >= 400 - 40)
+
+  def test_the_40_to_50_kph_blend(self, stock_cc, stock_cs):
+    # wanting more than the ceiling while speed sweeps through the map's blend: the EPS applies
+    # its ceiling, never above it, and the report says so
+    plan = [(1, 1.0, float(v) / 3.6, False) for v in np.repeat(np.linspace(30, 60, 300), 2)]
+    a = self.run(stock_cc, stock_cs, [(300, 1.0, 30 / 3.6, False)] + plan)
+    speeds = np.concatenate([np.full(300, 30.), np.repeat(np.linspace(30, 60, 300), 2)])
+    ceil = np.array([eps_model.ceiling(v) for v in speeds])
+    assert np.all(a[:, 1] <= ceil + 35)
+    settled = slice(250, None)
+    err = a[settled, 3] - a[settled, 1]
+    assert np.sqrt(np.sum(err ** 2) / len(err)) < 40
+
+  def test_the_panda_accepts_every_frame(self, stock_cc, stock_cs):
+    rng = np.random.default_rng(0)
+    plan = [(int(rng.integers(5, 60)), float(rng.uniform(-1, 1)), float(rng.uniform(3, 35)), bool(rng.random() < 0.1))
+            for _ in range(200)]
+    panda = Panda()
+    for i, req in enumerate(self.run(stock_cc, stock_cs, plan)[:, 2]):
+      panda.driver(i, 0)
+      assert panda.tx_torque(int(req)), f"panda refused {req} at frame {i}"

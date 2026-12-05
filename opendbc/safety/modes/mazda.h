@@ -203,11 +203,12 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
     .type = TorqueDriverLimited,
   };
 
-  // The measured EPS envelope, which MAZDA_PARAM_EPS_HW selects over the one above: the EPS's ~1000 counts/s hardware slew (12 counts per 12 ms 0x241
-  // frame) at 100 Hz, with max_rate_down equal to the controller retreat rate so driver-limit
-  // winddown frames remain valid.
+  // The 2022 EPS's envelope, which MAZDA_PARAM_EPS_HW selects over the one above. max_torque is
+  // where the EPS's own map stops giving more torque (its plateau below 40 km/h; it limits itself
+  // to 622 counts from 50 km/h), the rate about its 933 counts/s slew at 100 Hz, with max_rate_down
+  // equal to the controller retreat rate so driver-limit winddown frames remain valid.
   const TorqueSteeringLimits MAZDA_EPS_HW_STEERING_LIMITS = {
-    .max_torque = 1200,
+    .max_torque = 1320,
     .max_rate_up = 10,
     .max_rate_down = 10,
     .max_rt_delta = 320,
