@@ -7,6 +7,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
+from opendbc.car.mazda.eps_model import ceiling_request_lookup
 from opendbc.car.vin import Vin, is_valid_vin
 
 Ecu = CarParams.Ecu
@@ -19,7 +20,7 @@ class CarControllerParams:
   # their numbers from here. Evidence for every constant below: the Constants tables in
   # docs/zoompilot/mazda-lateral.md and mazda-longitudinal.md.
   EPS_STEER_MAX = 1200            # theoretical max_steer 2047
-  STEER_DELTA_UP = 10             # torque increase per refresh: the EPS's own ~1000 counts/s slew
+  STEER_DELTA_UP = 10             # torque increase per refresh: the EPS's own slew is 933 counts/s
   STEER_DELTA_DOWN = 10           # torque decrease per refresh
   STEER_DRIVER_ALLOWANCE = 15     # allowed driver torque before start limiting
   STEER_DRIVER_MULTIPLIER = 15    # weight driver torque, tuned for the 2022 EPS
@@ -93,14 +94,18 @@ class CarControllerParams:
 
     # One scale at every speed keeps the learned torque parameters in one unit (docs/zoompilot/lateral-tune.md).
     self.STEER_MAX = self.EPS_STEER_MAX
-    # Clamp to the measured applied-torque ceiling so controlsd can detect saturation.
-    self.EPS_CEILING_LOOKUP = ([8.0, 8.5, 9.4, 10.3, 11.2, 12.1, 13.0, 13.9, 14.5],
-                               [1148, 1132, 1092, 1048, 1012,  920,  808,  676,  620])
+    # Clamp the request where the EPS stops delivering more, so controlsd sees saturation there and
+    # no command sits in counts the EPS ignores. From the firmware's map and speed limit
+    # (eps_model.py), which reproduces LKAS_EFFECTIVE to 4 counts rms over 507k active frames; legacy
+    # firmware shares the tune and only adds the 45 kph floor. The carcontroller indexes it by
+    # ENGINE_DATA speed, the EPS's own; the rail consumers (torque controller, UI bar) by vEgo, at
+    # most ~10 counts apart inside the 40-50 km/h blend.
+    self.EPS_CEILING_LOOKUP = ceiling_request_lookup(self.STEER_MAX)
 
     if CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # Stop commanding after sustained zero delivery to avoid a camera steering fault. Use
       # LKAS_EFFECTIVE because LKAS_BLOCK may still permit partial delivery.
-      self.STEER_UNDELIVERED_MIN = 200      # counts; below this the EPS rounds to zero anyway
+      self.STEER_UNDELIVERED_MIN = 200      # counts; a request the EPS plainly delivers once its fade-in is done
       self.STEER_UNDELIVERED_FRAMES = 20    # 200 ms at 100 Hz
 
       # Alert only after sustained non-delivery above maneuvering speed. Suppress normal

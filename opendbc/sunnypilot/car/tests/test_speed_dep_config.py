@@ -110,8 +110,9 @@ class TestSteerRailSchedule:
     assert all(0.0 < r <= 1.0 for r in rail)
     # the ceiling over the one 1200-count scale: monotone, no cliff to interpolate across
     assert rail == sorted(rail, reverse=True)
-    assert rail[0] == pytest.approx(1148.0 / 1200.0)
-    assert rail[-1] == pytest.approx(620.0 / 1200.0)
+    # the full scale where the firmware's map takes more than it, its 622-count limit from 50 km/h
+    assert rail[0] == pytest.approx(1.0)
+    assert rail[-1] == pytest.approx(629.0 / 1200.0)
 
   def test_no_ceiling_returns_none(self):
     assert get_steer_rail_schedule(brand_cp(brand="toyota")) is None

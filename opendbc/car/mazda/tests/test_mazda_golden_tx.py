@@ -247,11 +247,12 @@ def test_scenario_reaches_every_state():
   # the hand-back: default-session requests, never tester present, synthetic frames until the radar is back
   assert SESSION_DFLT_DAT in {d for _, d in uds("handback")} and TESTER_PRESENT_DAT not in {d for _, d in uds("handback")}
   assert 0x21b in tx_addrs("handback")
-  assert max(r["torque_can"] for r in by_phase["engage_steer_ramp"]) > 1000
-  # the 10 m/s command winds down at STEER_DELTA_DOWN a frame, settles on the 620 rail, then walks
+  # 10 m/s (36 km/h): the firmware model's request ceiling, where the EPS stops delivering more
+  assert max(r["torque_can"] for r in by_phase["engage_steer_ramp"]) == 955
+  # the 10 m/s command winds down at STEER_DELTA_DOWN a frame, settles on the 629 rail, then walks
   # to the opposite rail at 10 a frame (190 frames leave room for the 123-frame crossing)
-  assert by_phase["highway_rail"][49]["torque_can"] == 620
-  assert min(r["torque_can"] for r in by_phase["highway_rail"]) == -620
+  assert by_phase["highway_rail"][49]["torque_can"] == 629
+  assert min(r["torque_can"] for r in by_phase["highway_rail"]) == -629
   assert {r["accel"] for r in by_phase["hold_on_the_plan"][-50:]} == {-1.0}
   assert {r["accel"] for r in by_phase["hold_body_latched"][-10:]} == {-0.001}  # raw -1, recorded to 4 decimals
   # a body-latched hold releases in-protocol: the pulse, and no button frame

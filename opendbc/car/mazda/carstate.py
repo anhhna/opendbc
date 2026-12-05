@@ -43,6 +43,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.crz_btns_counter = 0
     self.acc_active_last = False
     self.lkas_allowed_speed = False
+    self.eps_speed = 0.
     # The cluster reports a head-up display (Active Driving Display): where the car's own
     # hands-on-wheel text is drawn. A cluster without one only chimes.
     self.hud_fitted = False
@@ -195,6 +196,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Match panda's ENGINE_DATA source for the standstill decision.
     speed_kph = cp.vl["ENGINE_DATA"]["SPEED"]
     ret.standstill = speed_kph <= .1
+    # The speed the EPS indexes its torque map and limit by.
+    self.eps_speed = speed_kph * CV.KPH_TO_MS
 
     can_gear = int(cp.vl["GEAR"]["GEAR"])
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(can_gear, None))

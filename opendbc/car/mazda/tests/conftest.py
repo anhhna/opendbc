@@ -175,6 +175,7 @@ def set_car_state(cs: CarState, out=None, *, body_hold=False, stock_radar_alive=
   which is how a brake-dropout (raw low, filtered held) is staged.
   """
   cs.out = out if out is not None else car_state(**out_kwargs)
+  cs.eps_speed = cs.out.vEgoRaw
   cs.body_hold = body_hold
   cs.cruise_enabled = cs.out.cruiseState.enabled if cruise_enabled is None else cruise_enabled
   cs.cruise_available = cs.out.cruiseState.available if cruise_available is None else cruise_available

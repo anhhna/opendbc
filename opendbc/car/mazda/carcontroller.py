@@ -105,7 +105,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
       # Clamp to applied EPS authority so controlsd can detect saturation. Keep this separate
       # from STEER_MAX because the torque parameters are expressed on STEER_MAX.
-      eps_ceiling = round(float(np.interp(CS.out.vEgoRaw, self.params.EPS_CEILING_LOOKUP[0],
+      eps_ceiling = round(float(np.interp(CS.eps_speed, self.params.EPS_CEILING_LOOKUP[0],
                                           self.params.EPS_CEILING_LOOKUP[1])))
       new_torque = int(np.clip(new_torque, -eps_ceiling, eps_ceiling))
 
