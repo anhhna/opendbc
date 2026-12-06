@@ -54,8 +54,7 @@ class CarControllerParams:
   # and the EPS's slew takes 0.5-1 s to back off: the command limit-cycles. This scale on the
   # torque controller's kp ends it on the fitted plant (docs/zoompilot/mazda-lateral.md, "Crawl");
   # below 2 m/s it gives back gain, or the wheel stays stuck short of a parking-speed target.
-  LOW_SPEED_KP_SCALE_BP = [2., 3., 7.5]  # m/s
-  LOW_SPEED_KP_SCALE_V = [0.6, 0.4, 1.]
+  LOW_SPEED_KP_SCALE_LOOKUP = ([2., 3., 7.5], [0.6, 0.4, 1.])  # m/s, factor
   # The delivered ceiling by speed: the map's plateau, then the speed limit (1117 counts to 30 km/h,
   # 995 at 40, 622 from 50). controlsd sees saturation there. Legacy firmware shares the tune and
   # adds only the 45 kph floor.
@@ -177,7 +176,8 @@ class MazdaFlags(IntFlag):
   # LKAS_TRACK_STATE standby semantics.
   STEER_TO_ZERO_EPS = 2
   # Every other gen1 Mazda EPS: the same hardware on firmware that keeps the 45 kph floor. Same
-  # envelope and tune; the floor, the non-delivery latch and alpha long stay with steer-to-zero.
+  # envelope and tune; the floor, the start-up hold, the refusal alert and alpha long stay with
+  # steer-to-zero.
   LEGACY_FW_EPS = 4
   # Everything keyed on the measured hardware rather than on what the firmware permits.
   EPS_HW = STEER_TO_ZERO_EPS | LEGACY_FW_EPS

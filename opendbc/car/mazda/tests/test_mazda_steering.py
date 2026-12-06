@@ -438,12 +438,6 @@ def test_the_startup_hold_zeroes_the_steer_command(stock_cc, stock_cs):
     assert actuators.torqueOutputCan == -i * stock_cc.params.STEER_DELTA_UP
 
 
-def test_the_startup_hold_is_the_steer_to_zero_eps_only(stock_cc, stock_cs):
-  stock_cc.steer_to_zero = False
-  actuators, _ = step(stock_cc, stock_cs, steer_startup_hold=True, long_active=False, enabled=True, lat_active=True, torque=-1.0, v_ego=0.3)
-  assert actuators.torqueOutputCan == -stock_cc.params.STEER_DELTA_UP
-
-
 def test_a_block_keeps_the_command(stock_cc, stock_cs):
   # The EPS applies nothing outside its torque state but its fade-out, and nothing in its firmware
   # faults on a request it is not applying: the command rides through a block unchanged.

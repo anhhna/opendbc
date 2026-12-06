@@ -6,7 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 
 carstate through the real CarInterface and its parsers: the FSC settle gate, stockFcw, the
 radar session response, the body hold, the two-master guard, the speed sign unit, cancel
-under braking, cruiseState.standstill and the LKAS non-delivery latch.
+under braking, cruiseState.standstill, the start-up hold and the refusal alert.
 """
 import pytest
 
@@ -14,7 +14,7 @@ from opendbc.car import Bus, DT_CTRL
 from opendbc.car import structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda import mazdacan
-from opendbc.car.mazda.carstate import ButtonType, LKAS_REARM_FRAMES, LKAS_REARM_FAULT_FRAMES
+from opendbc.car.mazda.carstate import ButtonType, LKAS_REARM_FRAMES, LKAS_REARM_FAULT_FRAMES, STEER_REFUSED_ALERT_FRAMES
 from opendbc.car.mazda.tests.conftest import car_interface, car_params, car_params_sp, packer
 from opendbc.car.mazda.values import CAR, CarControllerParams
 
@@ -560,7 +560,6 @@ class SteerRateRig:
   def __init__(self):
     self.CI = car_interface(alpha_long=False)
     self.CS = self.CI.CS
-    self.params = self.CS.params
     self.packer = packer()
     self.frame = 0
 
@@ -638,7 +637,7 @@ class TestRefusalAlert:
     rig = SteerRateRig()
     for _ in range(100):
       rig.step(600, 600, 0)
-    frames = round(rig.params.STEER_REFUSED_ALERT_T / DT_CTRL)
+    frames = STEER_REFUSED_ALERT_FRAMES
     ret = self.hold(rig, frames - 1)
     assert not ret.steerFaultTemporary
     ret = self.hold(rig, 2)
@@ -654,7 +653,7 @@ class TestRefusalAlert:
 
   def test_not_below_road_speed(self):
     rig = SteerRateRig()
-    v = rig.params.STEER_REFUSED_ALERT_MIN_SPEED - 0.5
+    v = CarControllerParams.STEER_REFUSED_ALERT_MIN_SPEED - 0.5
     ret = self.hold(rig, 600, speed_kph=v * CV.MS_TO_KPH)
     assert not ret.steerFaultTemporary
 
@@ -858,7 +857,7 @@ class TestLkasRearm:
     assert rig.CS.lkas_arming
 
   def test_a_clear_block_past_the_window_ends_it_without_a_request(self):
-    # a straight road: requests under STEER_UNDELIVERED_MIN deliver nothing even when healthy
+    # a straight road: small requests deliver nothing even when healthy
     rig = SteerRateRig()
     self.off_then_on(rig)
     for _ in range(LKAS_REARM_FRAMES):

@@ -66,8 +66,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     IntelligentCruiseButtonManagementInterface.__init__(self, CP, CP_SP)
     MadsCarController.__init__(self)
     self.params = CarControllerParams(CP)
-    # The start-up hold belongs to the steer-to-zero firmware alone.
-    self.steer_to_zero = bool(CP.flags & MazdaFlags.STEER_TO_ZERO_EPS)
     # apply_driver_steer_torque_limits' view of the params, with this frame's request steps
     self.request_limits = SimpleNamespace(STEER_DELTA_UP=self.params.STEER_DELTA_UP, STEER_DELTA_DOWN=self.params.STEER_DELTA_DOWN,
                                           STEER_DRIVER_ALLOWANCE=self.params.STEER_DRIVER_ALLOWANCE,
@@ -146,7 +144,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                                       self.request_limits, self.params.EPS_STEER_MAX)
 
     # Exactly zero until the EPS first applies torque: its start-up check faults on anything else.
-    if self.steer_to_zero and CS.steer_startup_hold:
+    if CS.steer_startup_hold:
       apply_torque = 0
 
     # Do not cancel a stock MRCC engagement while the stock radar still owns the bus.

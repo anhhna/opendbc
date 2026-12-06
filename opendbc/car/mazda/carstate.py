@@ -52,12 +52,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.lkas_blocked = False
     self.lkas_effective = 0
     self.lkas_track_state = False
-    self.params = CarControllerParams(CP)
     # The EPS's LKAS state machine, read from its firmware (docs/zoompilot/mazda-lateral.md, "LKAS_BLOCK
     # and the EPS state machine"). Until it first applies torque in this session its start-up check
     # may still be watching for exactly zero requests, and a nonzero one there is a latched LKAS_FAULT.
-    self.lkas_engaged_once = False
-    self.steer_startup_hold = False
+    self.steer_startup_hold = bool(CP.flags & MazdaFlags.STEER_TO_ZERO_EPS)
     # LKAS_BLOCK with LKAS_TRACK_STATE clear is the EPS engaged but refusing torque (or faulted), not
     # its standby: frames since it began, and frames since the EPS last saw a nonzero request.
     self.lkas_refused_frames = 0
@@ -153,17 +151,17 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # The start-up check passes before the EPS can first leave standby, so a zero request until
     # then costs nothing it would have applied. Only a received frame counts: the parser reads
     # LKAS_BLOCK 0 before the first one arrives.
-    self.lkas_engaged_once |= steer_rate_received and not self.lkas_blocked
-    self.steer_startup_hold = not self.lkas_engaged_once
+    if steer_rate_received and not self.lkas_blocked:
+      self.steer_startup_hold = False
 
     self.lkas_request_idle_frames = 0 if lkas_request != 0 else self.lkas_request_idle_frames + 1
     refused = self.lkas_blocked and not self.lkas_track_state and not self.lkas_setting_invalid
     self.lkas_refused_frames = self.lkas_refused_frames + 1 if refused else 0
-    # A refusal is only ours to report while we are steering and the car is at road speed.
-    self.steer_refused_alert = (self.lkas_refused_frames >= STEER_REFUSED_ALERT_FRAMES and
-                                self.lkas_request_idle_frames <= STEER_REQUEST_RECENT_FRAMES and
-                                v_ego_raw >= self.params.STEER_REFUSED_ALERT_MIN_SPEED) or \
-                               (self.steer_refused_alert and refused)
+    # Set once the refusal is ours to report (we are steering, at road speed); held while it lasts.
+    self.steer_refused_alert = refused and (self.steer_refused_alert or (
+      self.lkas_refused_frames >= STEER_REFUSED_ALERT_FRAMES and
+      self.lkas_request_idle_frames <= STEER_REQUEST_RECENT_FRAMES and
+      v_ego_raw >= CarControllerParams.STEER_REFUSED_ALERT_MIN_SPEED))
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -220,9 +218,6 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.lkas_track_state = cp.vl["STEER_RATE"]["LKAS_TRACK_STATE"] == 1
     # Count the torque requests the panda turned away; a refused zero carries nothing.
     self.lkas_rejected = sum(1 for v in can_parsers[Bus.loopback].vl_all["CAM_LKAS"]["LKAS_REQUEST"] if v != 0)
-    if self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
-      self.update_lkas_state(ret.vEgoRaw, cp.vl["STEER_RATE"]["LKAS_REQUEST"], len(cp.vl_all["STEER_RATE"]["LKAS_BLOCK"]) > 0)
-
     if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # LKAS is enabled at 52kph going up and disabled at 45kph going down
       # wait for LKAS_BLOCK signal to clear when going up since it lags behind the speed sometimes
@@ -232,6 +227,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
         self.lkas_allowed_speed = False
     else:
       self.lkas_allowed_speed = True
+      self.update_lkas_state(ret.vEgoRaw, cp.vl["STEER_RATE"]["LKAS_REQUEST"], len(cp.vl_all["STEER_RATE"]["LKAS_BLOCK"]) > 0)
 
     # Require fresh CAM_LANEINFO because missing and stale parser values can appear settled.
     cam_laneinfo_fresh = self.cam_laneinfo_live
