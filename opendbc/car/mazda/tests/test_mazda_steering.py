@@ -154,56 +154,14 @@ class TestCarControllerParams:
     for attr in ('STEER_MAX', 'EPS_CEILING_LOOKUP', 'STEER_DELTA_UP', 'STEER_DELTA_DOWN',
                  'STEER_DRIVER_MULTIPLIER', 'STEER_DRIVER_SAMPLES', 'STEER_DRIVER_MARGIN'):
       assert getattr(legacy, attr) == getattr(stz, attr), attr
-    # the latch reads LKAS_TRACK_STATE semantics only the steer-to-zero firmware has
-    assert not hasattr(legacy, 'STEER_UNDELIVERED_FRAMES')
 
-  def test_undelivered_threshold_clears_normal_operation(self):
-    # 20 frames is an order of magnitude clear of both populations: across 96k unblocked
-    # frames with |request| > 200 the longest run of LKAS_EFFECTIVE == 0 is 2 frames, while
-    # blocked runs reach 183. Derivation: tools/mazda_long/analyze_lkas_nondelivery.py
+  def test_the_refusal_alert_sits_between_the_benign_and_faulting_populations(self):
     params = cx5_2022_params()
-    assert params.STEER_UNDELIVERED_FRAMES > 2 * 5
-    assert params.STEER_UNDELIVERED_FRAMES < 183 // 2
-    # the request has to clear the rate limiter's walk before the count can start, so the
-    # minimum must sit above what one STEER_DELTA_UP step delivers
-    assert params.STEER_UNDELIVERED_MIN > params.STEER_DELTA_UP
-
-  def test_the_alert_thresholds_sit_between_the_benign_and_faulting_populations(self):
-    # The camera latches CAM_LKAS.ERR_BIT_1 on a budget of LKAS requests the EPS never applies
-    # (route 00000139 seg 14). carstate owns the latch (test_mazda_carstate.py); the controller
-    # obeys it (test_carstate_undelivered_latch_zeroes_the_steer_command below).
-    params = cx5_2022_params()
-    # above the speed gate, non-delivery runs reach 30 frames on every route that never
-    # faulted and 315 on the two that did, so the hold has to clear the first and not the
-    # second. Same separation argument as STEER_UNDELIVERED_FRAMES itself.
-    total = params.STEER_UNDELIVERED_FRAMES + params.STEER_UNDELIVERED_ALERT_FRAMES
-    assert total > 30 * (100 / 85)
-    assert total < 315 * (100 / 85)
-    # Honda's per-car low-speed alert minimums span 2-15 mph; ours has to sit in that range,
-    # above the block's own release band (p90 4.97 m/s) so a creep-away cannot arm the alert
-    # on its way out, and below where route 148's fault began (5.9 m/s)
-    assert params.STEER_UNDELIVERED_ALERT_MIN_SPEED > 4.97
-    assert params.STEER_UNDELIVERED_ALERT_MIN_SPEED < 5.9
-    assert params.STEER_UNDELIVERED_ALERT_MIN_SPEED < 15. * CV.MPH_TO_MS
-    # 1660 of 1915 LKAS_BLOCK episodes in 64 h begin below 0.5 m/s (the EPS's standby from a
-    # stop, read through wheel-speed quantisation); every latched block that began above it
-    # and armed the alert was a fault, the slowest of them route 00000148's at 4.6 m/s
-    # (tools/mazda_long/replay_undelivered_alert.py)
-    assert params.STEER_UNDELIVERED_ALERT_ORIGIN_SPEED > 0.5
-    assert params.STEER_UNDELIVERED_ALERT_ORIGIN_SPEED < 4.6
-
-
-def test_carstate_undelivered_latch_zeroes_the_steer_command(stock_cc, stock_cs):
-  # carstate owns the latch (STEER_RATE request vs delivery); the controller only obeys it
-  lat = dict(long_active=False, enabled=True, lat_active=True, torque=1.0, v_ego=10.)
-  for _ in range(50):
-    step(stock_cc, stock_cs, **lat)
-  assert stock_cc.apply_torque_last > stock_cc.params.STEER_UNDELIVERED_MIN
-  step(stock_cc, stock_cs, steer_undelivered=True, **lat)
-  assert stock_cc.apply_torque_last == 0
-  # the latch clearing walks the command back up from zero at STEER_DELTA_UP
-  step(stock_cc, stock_cs, steer_undelivered=False, **lat)
-  assert stock_cc.apply_torque_last == stock_cc.params.STEER_DELTA_UP
+    # Honda's per-car low-speed alert minimums span 2-15 mph; ours sits in that range and below
+    # where route 148's fault began (5.9 m/s)
+    assert 2. * CV.MPH_TO_MS < params.STEER_REFUSED_ALERT_MIN_SPEED < 5.9
+    # non-delivery runs above 10 mph reach 0.35 s on routes that never faulted, 3.7 s on the two that did
+    assert 0.35 < params.STEER_REFUSED_ALERT_T < 3.7
 
 
 @pytest.mark.parametrize("lat_active", [True, False])
@@ -455,29 +413,47 @@ class TestDriverOverride:
   def test_the_same_push_keeps_the_same_share_at_every_speed(self, v_ego):
     full = self.settle(v_ego, 0)
     assert self.settle(v_ego, -15) == full
-    assert self.settle(v_ego, -32.5) == pytest.approx(full * 0.5, abs=1)
-    assert self.settle(v_ego, -50) == 0
+    assert self.settle(v_ego, -21) == pytest.approx(full * 0.5, abs=1)
+    assert self.settle(v_ego, -27) == 0
+
+  def test_all_of_it_is_given_up_before_the_eps_drops_lkas(self):
+    # The EPS's override exit: filtered driver torque past 768 sensor units (x 10/256 on 0x240: 30
+    # counts) against its LKAS torque for 1.5 s, then 3 s of standby and a 2 s fade-in.
+    assert CarControllerParams.STEER_OVERRIDE_BP[-1] < 768 * 10 / 256
+    assert CarControllerParams.STEER_OVERRIDE_V[-1] == 0.
 
   def test_a_push_with_the_command_keeps_all_of_it(self):
     assert self.settle(30., 40) == self.settle(30., 0)
 
 
-def test_carstate_first_engage_hold_zeroes_the_steer_command(stock_cc, stock_cs):
-  # carstate derives the hold (first engagement of the cycle, standby, crawl); the controller only obeys it
+def test_the_startup_hold_zeroes_the_steer_command(stock_cc, stock_cs):
+  # carstate holds until the EPS first applies torque (its start-up check); the controller obeys it
   lat = dict(long_active=False, enabled=True, lat_active=True, torque=-1.0, v_ego=0.3)
-  actuators, _ = step(stock_cc, stock_cs, steer_first_engage_hold=True, **lat)
+  actuators, _ = step(stock_cc, stock_cs, steer_startup_hold=True, **lat)
   assert actuators.torqueOutputCan == 0
   assert stock_cc.apply_torque_last == 0
   # released, the command walks up from zero at STEER_DELTA_UP
   for i in range(1, 4):
-    actuators, _ = step(stock_cc, stock_cs, steer_first_engage_hold=False, **lat)
+    actuators, _ = step(stock_cc, stock_cs, steer_startup_hold=False, **lat)
     assert actuators.torqueOutputCan == -i * stock_cc.params.STEER_DELTA_UP
 
 
-def test_the_first_engage_hold_is_the_steer_to_zero_eps_only(stock_cc, stock_cs):
+def test_the_startup_hold_is_the_steer_to_zero_eps_only(stock_cc, stock_cs):
   stock_cc.steer_to_zero = False
-  actuators, _ = step(stock_cc, stock_cs, steer_first_engage_hold=True, long_active=False, enabled=True, lat_active=True, torque=-1.0, v_ego=0.3)
+  actuators, _ = step(stock_cc, stock_cs, steer_startup_hold=True, long_active=False, enabled=True, lat_active=True, torque=-1.0, v_ego=0.3)
   assert actuators.torqueOutputCan == -stock_cc.params.STEER_DELTA_UP
+
+
+def test_a_block_keeps_the_command(stock_cc, stock_cs):
+  # The EPS applies nothing outside its torque state but its fade-out, and nothing in its firmware
+  # faults on a request it is not applying: the command rides through a block unchanged.
+  lat = dict(long_active=False, enabled=True, lat_active=True, torque=0.5, v_ego=10.)
+  for _ in range(400):  # past the fade-in and its boost
+    step(stock_cc, stock_cs, **lat)
+  held = stock_cc.apply_torque_last
+  for _ in range(300):
+    step(stock_cc, stock_cs, lkas_blocked=True, **lat)
+  assert stock_cc.apply_torque_last == held
 
 
 class TestTorqueTune:

@@ -51,6 +51,17 @@ def get_tune_scale(CP) -> float:
   return float(getattr(_controller_params_class(CP), 'TUNE_SCALE', 1.0))
 
 
+def get_low_speed_kp_scale(CP):
+  """(speed_bp, scale) on the torque controller's proportional gain, or None. The brand's
+  CarControllerParams.LOW_SPEED_KP_SCALE_BP/_V: an EPS whose wheel sticks and slips at a crawl
+  behind a slow slew cannot take upstream's low-speed gain without limit-cycling."""
+  ccp = _controller_params_class(CP)
+  bp, v = getattr(ccp, 'LOW_SPEED_KP_SCALE_BP', None), getattr(ccp, 'LOW_SPEED_KP_SCALE_V', None)
+  if bp is None or v is None:
+    return None
+  return [float(x) for x in bp], [float(x) for x in v]
+
+
 def get_steer_rail_schedule(CP):
   """Normalized fraction of the carcontroller's steer scale the EPS will actually deliver,
   by speed: EPS_CEILING_LOOKUP / STEER_MAX, clipped to 1.0. None when the brand declares no

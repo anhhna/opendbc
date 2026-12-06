@@ -38,8 +38,10 @@ class CarControllerParams:
   STEER_DRIVER_FACTOR = 1         # from dbc
   # The EPS's own slew on delivered torque, per refresh: the command never leads what it applies.
   EPS_SLEW = SLEW_COUNTS_PER_S * DT_CTRL
-  # The share of the command given up to a driver pushing against it, the same at every speed.
-  STEER_OVERRIDE_BP = [STEER_DRIVER_ALLOWANCE, 50]  # opposing driver torque, counts
+  # The share of the command given up to a driver pushing against it, the same at every speed. The
+  # EPS drops LKAS for 3 s once its filtered driver torque (0x240 reports it x 10/256) exceeds 768,
+  # i.e. 30 counts here, against its own LKAS torque for 1.5 s; all of it is given up before that.
+  STEER_OVERRIDE_BP = [STEER_DRIVER_ALLOWANCE, 27]  # opposing driver torque, counts
   STEER_OVERRIDE_V = [1., 0.]                       # fraction of the command kept
   STEER_STEP = 1  # 100 Hz
   # params.toml's tunes and the manual torque override are on upstream's STEER_MAX in request
@@ -47,6 +49,13 @@ class CarControllerParams:
   # where those single-number tunes are fitted; the speed-dep seeds carry the rest of the range.
   TUNE_STEER_MAX = 800
   TUNE_SCALE = STEER_MAX / (TUNE_STEER_MAX * small_signal_gain(100.))
+  # Upstream's proportional gain is a constant ~90 delivered counts per degree of wheel error at
+  # every speed. At a crawl this wheel sticks until ~450 counts and then slips at 50-70 deg/s,
+  # and the EPS's slew takes 0.5-1 s to back off: the command limit-cycles. This scale on the
+  # torque controller's kp ends it on the fitted plant (docs/zoompilot/mazda-lateral.md, "Crawl");
+  # below 2 m/s it gives back gain, or the wheel stays stuck short of a parking-speed target.
+  LOW_SPEED_KP_SCALE_BP = [2., 3., 7.5]  # m/s
+  LOW_SPEED_KP_SCALE_V = [0.6, 0.4, 1.]
   # The delivered ceiling by speed: the map's plateau, then the speed limit (1117 counts to 30 km/h,
   # 995 at 40, 622 from 50). controlsd sees saturation there. Legacy firmware shares the tune and
   # adds only the 45 kph floor.
@@ -66,6 +75,13 @@ class CarControllerParams:
   STOCK_RADAR_GUARD_T = 1.27   # silence before ownership is trusted, ~12x the longest stock gap
   STOCK_RADAR_ACK_GUARD_T = 0.25  # the same once the radar acknowledged our programming request
   CAM_LANEINFO_FRESH_T = 1.5   # longer than one ~2 Hz CAM_LANEINFO period
+
+  # The steer-to-zero EPS engaged but refusing torque (LKAS_BLOCK without TRACK_STATE) this long at
+  # road speed, having been sent torque this recently, is a lost steering stream: the steerFaultTemporary
+  # banner. 63 h of drives: 7 such, every one beside a camera fault or a refused 0x243 burst.
+  STEER_REFUSED_ALERT_T = 1.0
+  STEER_REFUSED_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS
+  STEER_REQUEST_RECENT_T = 2.0
 
   # The car's lane keep back on, the EPS holds LKAS_BLOCK for ~3 s whatever it is sent.
   LKAS_REARM_T = 3.0           # no lift of the block counts before this
@@ -127,20 +143,6 @@ class CarControllerParams:
     # Use a sample window and margin to stay inside panda's fresher driver-torque envelope.
     self.STEER_DRIVER_SAMPLES = 10
     self.STEER_DRIVER_MARGIN = 2
-
-    if CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
-      # Stop commanding after sustained zero delivery to avoid a camera steering fault. Use
-      # LKAS_EFFECTIVE because LKAS_BLOCK may still permit partial delivery.
-      self.STEER_UNDELIVERED_MIN = 200      # counts; a request the EPS plainly delivers once its fade-in is done
-      self.STEER_UNDELIVERED_FRAMES = 20    # 200 ms at 100 Hz
-
-      # Alert only after sustained non-delivery above maneuvering speed. Suppress normal
-      # low-speed standby blocks identified by LKAS_TRACK_STATE.
-      self.STEER_UNDELIVERED_ALERT_FRAMES = 80    # 0.8 s at 100 Hz, on top of the latch's 0.2
-      self.STEER_UNDELIVERED_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS
-      # A block that began below this speed is the EPS's standby from a stop; only one that began
-      # rolling can be a dropout. carstate's first-engagement hold uses the same boundary.
-      self.STEER_UNDELIVERED_ALERT_ORIGIN_SPEED = 1.0  # m/s
 
 
 @dataclass
