@@ -21,12 +21,15 @@ from opendbc.car.mazda.tests.conftest import CAM_LKAS, LongCtrlState, car_contro
   mazda_car_state, parse_frame, step
 from opendbc.car.mazda import eps_model
 from opendbc.car.mazda.tests.eps_sim import EpsModel
-from opendbc.car.mazda.values import CAR, CarControllerParams, MazdaSafetyFlags
+from types import SimpleNamespace
+
+from opendbc.car.mazda.values import CAR, CarControllerParams, MazdaFlags, MazdaSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
 
 SWAPPED_EPS_FW = eps_fw(b'KSD5-3210X-C-00\x00\x00\x00\x00\x00\x00\x00\x00\x00')
 LEGACY_FW_EPS = eps_fw(b'K319-3210X-B-00' + b'\x00' * 9)  # THACO CX-5 2023, keeps the floor
+AUTHORITY_EPS_FW = eps_fw(b'KSD5-3210X-Z-00' + b'\x00' * 9)  # KSD5-3210X-C with the authority patch
 PANDA_DRIVER_SAMPLES = 6  # the panda's driver-torque window, MAX_SAMPLE_VALS in safety/declarations.h
 
 
@@ -404,10 +407,13 @@ class TestDriverTorqueHeadroom:
     rejected, full_retreats = [], 0
     for i, (driver_torque, target) in enumerate(frames, start=frame0 + 1):
       panda.driver(i, driver_torque)
-      cmd = apply_driver_steer_torque_limits(target, ctrl_last, driver_torque, params, params.STEER_MAX)
+      up, down = params.request_deltas(ctrl_last)
+      limits = SimpleNamespace(STEER_DELTA_UP=up, STEER_DELTA_DOWN=down, STEER_DRIVER_ALLOWANCE=params.STEER_DRIVER_ALLOWANCE,
+                               STEER_DRIVER_FACTOR=params.STEER_DRIVER_FACTOR, STEER_DRIVER_MULTIPLIER=params.STEER_DRIVER_MULTIPLIER)
+      cmd = apply_driver_steer_torque_limits(target, ctrl_last, driver_torque, limits, params.STEER_MAX)
       if not panda.tx_torque(cmd):
         rejected.append((i, cmd, ctrl_last, driver_torque))
-      full_retreats += abs(cmd) == abs(ctrl_last) - params.STEER_DELTA_DOWN
+      full_retreats += abs(cmd) == abs(ctrl_last) - down
       ctrl_last = cmd
     return rejected, full_retreats, ctrl_last
 
@@ -421,7 +427,7 @@ class TestDriverTorqueHeadroom:
     params, panda = cx5_2022_params(), Panda()
     max_torque = params.STEER_MAX
     # ramp up to full torque with no driver input
-    ramp = [(0, max_torque * sign)] * (max_torque // params.STEER_DELTA_UP + 5)
+    ramp = [(0, max_torque * sign)] * (max_torque // params.STEER_DELTA_UP + 5)  # more than the zone rule needs
     rejected, _, last = self.limiter_loop(panda, params, ramp)
     assert rejected == []
     assert last == max_torque * sign
@@ -598,5 +604,87 @@ class TestClosedLoop:
             for _ in range(200)]
     panda = Panda()
     for i, req in enumerate(self.run(stock_cc, stock_cs, plan)[:, 2]):
+      panda.driver(i, 0)
+      assert panda.tx_torque(int(req)), f"panda refused {req} at frame {i}"
+
+  def test_the_flat_zone_is_crossed_at_the_eps_slew(self, stock_cc, stock_cs):
+    # below 40 km/h the last 186 delivered counts sit behind 660 request counts: at 10 a frame
+    # that was 0.66 s the EPS's slew did not ask for
+    a = self.run(stock_cc, stock_cs, [(300, 0., 20 / 3.6, False), (200, 1.0, 20 / 3.6, False)])[300:]
+    request = a[:, 2]
+    in_zone = (request > 660) & (request < 1320)
+    assert 15 <= in_zone.sum() <= 22
+    assert 30 <= np.diff(request).max() <= 35
+    assert request[-1] == 1320
+    # the delivered torque never moves faster than the EPS slews (three 4 ms ticks in a frame)
+    assert np.diff(a[:, 1]).max() <= 11.3
+
+
+class TestAuthorityEps:
+  """The authority-patched EPS (KSD5-3210X-Z-00), selected by its firmware version alone."""
+
+  LAT = TestClosedLoop.LAT
+
+  @staticmethod
+  def rig(car_fw):
+    cc = car_controller(alpha_long=False, car_fw=car_fw)
+    return cc, mazda_car_state(cc.CP, cc.CP_SP)
+
+  @staticmethod
+  def run(cc, cs, eps, plan):
+    out = []
+    for frames, torque, v_ego in plan:
+      for _ in range(frames):
+        actuators, _ = step(cc, cs, torque=torque, v_ego=v_ego, **TestClosedLoop.LAT)
+        applied = eps.step(actuators.torqueOutputCan, v_ego * CV.MS_TO_KPH, True, DT_CTRL)
+        out.append((applied, actuators.torqueOutputCan, actuators.torque * cc.params.STEER_MAX))
+    return np.array(out)
+
+  def test_only_the_patched_revision_selects_it(self):
+    assert car_params(car_fw=AUTHORITY_EPS_FW).flags & MazdaFlags.AUTHORITY_EPS
+    assert car_params(car_fw=AUTHORITY_EPS_FW).flags & MazdaFlags.STEER_TO_ZERO_EPS
+    for fw in (SWAPPED_EPS_FW, LEGACY_FW_EPS, None):
+      assert not car_params(car_fw=fw).flags & MazdaFlags.AUTHORITY_EPS
+    assert not controller_params().EPS_AUTHORITY
+    assert controller_params(car_fw=AUTHORITY_EPS_FW).EPS_AUTHORITY
+
+  def test_same_panda_envelope(self):
+    stock, patched = car_params(car_fw=SWAPPED_EPS_FW), car_params(car_fw=AUTHORITY_EPS_FW)
+    assert stock.safetyConfigs[0].safetyParam == patched.safetyConfigs[0].safetyParam
+
+  @pytest.mark.parametrize("kph", [60, 100, 130])
+  def test_highway_torque_reaches_the_low_speed_ceiling(self, kph):
+    cc, cs = self.rig(AUTHORITY_EPS_FW)
+    a = self.run(cc, cs, EpsModel(authority=True), [(300, 1.0, kph / 3.6)])
+    assert a[-1, 0] == pytest.approx(1117, abs=5)
+    assert a[-1, 1] == 1650
+    assert a[-1, 2] == pytest.approx(a[-1, 0], abs=5)
+    # and gets there at the EPS's slew: 1117 counts in 1.2 s plus the 2 s fade-in's remainder
+    assert np.diff(a[:, 0]).max() <= 11.3
+
+  @pytest.mark.parametrize("kph", [60, 100])
+  def test_the_stock_model_on_a_patched_eps_stays_at_the_stock_ceiling(self, kph):
+    # an unrecognised patched EPS: the controller stops where the stock map did
+    cc, cs = self.rig(SWAPPED_EPS_FW)
+    a = self.run(cc, cs, EpsModel(authority=True), [(300, 1.0, kph / 3.6)])
+    assert a[:, 1].max() <= 700
+    assert a[-1, 0] == pytest.approx(622, abs=45)
+
+  @pytest.mark.parametrize("kph", [60, 100])
+  def test_the_patched_model_on_a_stock_eps_reports_more_than_it_gets(self, kph):
+    # the wrong way round cannot happen by firmware version; if it did, the EPS still limits itself
+    cc, cs = self.rig(AUTHORITY_EPS_FW)
+    a = self.run(cc, cs, EpsModel(), [(300, 1.0, kph / 3.6)])
+    assert a[:, 0].max() <= 622 + 35
+
+  def test_the_panda_accepts_every_frame(self):
+    cc, cs = self.rig(AUTHORITY_EPS_FW)
+    rng = np.random.default_rng(1)
+    plan = [(int(rng.integers(5, 60)), float(rng.uniform(-1, 1)), float(rng.uniform(3, 38))) for _ in range(300)]
+    plan += [(400, 1.0, 30.), (400, -1.0, 30.)]  # rail to rail
+    panda = Panda()
+    reqs = self.run(cc, cs, EpsModel(authority=True), plan)[:, 1]
+    assert np.abs(reqs).max() == 1650
+    for i, req in enumerate(reqs):
       panda.driver(i, 0)
       assert panda.tx_torque(int(req)), f"panda refused {req} at frame {i}"

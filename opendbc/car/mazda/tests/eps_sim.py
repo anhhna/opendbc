@@ -26,7 +26,8 @@ OUT_CLAMP_UNITS = 1724.    # 0x56654
 class EpsModel:
   """Dynamic model of the EPS's camera torque, stepped at the EPS's own 4 ms tick."""
 
-  def __init__(self):
+  def __init__(self, authority: bool = False):
+    self.authority = authority  # the authority-patched tables (eps_model.AUTHORITY_*)
     self.u_filt = 0.
     self.fric_sign = 0.
     self.fric = 0.
@@ -58,7 +59,7 @@ class EpsModel:
   def step(self, request: float, speed_kph: float, torque_on: bool, dt: float) -> float:
     """Advance by dt seconds of a held request and speed; returns delivered counts."""
     self.time_debt += dt
-    at = _at(speed_kph)
+    at = _at(speed_kph, self.authority)
     while self.time_debt >= EPS_TICK - 1e-9:
       self._tick(request, at.row, at.limit / UNITS_TO_COUNTS, torque_on)
       self.time_debt -= EPS_TICK

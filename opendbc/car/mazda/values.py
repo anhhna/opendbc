@@ -7,7 +7,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
-from opendbc.car.mazda.eps_model import SLEW_COUNTS_PER_S, ceiling_lookup, small_signal_gain
+from opendbc.car.mazda.eps_model import SLEW_COUNTS_PER_S, ceiling_lookup, flat_span, small_signal_gain
 from opendbc.car.vin import Vin, is_valid_vin
 
 Ecu = CarParams.Ecu
@@ -22,9 +22,18 @@ class CarControllerParams:
   STEER_MAX = 1200                # delivered counts per unit torque: the scale every tune is on
   # The request envelope, mazda.h's MAZDA_EPS_HW_STEERING_LIMITS: the panda's safety tests take
   # their numbers from here.
-  EPS_STEER_MAX = 1320            # the map's plateau below 40 km/h; theoretical max_steer 2047
+  # The request that reaches the plateau on the authority-patched rows; the stock map is flat from
+  # 1320 and the controller never asks past the request that first reaches the ceiling.
+  EPS_STEER_MAX = 1650
   STEER_DELTA_UP = 10             # request increase per refresh
   STEER_DELTA_DOWN = 10           # request decrease per refresh
+  # Between the map's knee and its plateau a request count moves the delivered torque a fifth to
+  # a quarter as far, so a step there counts 2/7: 35 a frame inside it, which is the same 9 or so
+  # delivered counts a frame as 10 gives below the knee. request_deltas() and mazda.h's
+  # mazda_flat_span() are the two copies of this rule.
+  STEER_DELTA_FLAT_NUM = 5        # counts added to a step ...
+  STEER_DELTA_FLAT_DEN = 7        # ... per this many of its counts in that zone
+  STEER_RT_DELTA = 320            # the panda's 250 ms allowance, widened by the same rule
   STEER_DRIVER_ALLOWANCE = 15     # allowed driver torque before start limiting
   STEER_DRIVER_MULTIPLIER = 15    # weight driver torque, tuned for the 2022 EPS
   STEER_DRIVER_FACTOR = 1         # from dbc
@@ -96,7 +105,28 @@ class CarControllerParams:
   ACCEL_WINDUP_LIMIT = 4.0 * DT_CTRL     # m/s2 per frame
   ACCEL_WINDDOWN_LIMIT = -10.0 * DT_CTRL  # m/s2 per frame, clips only the p99.9+ steps
 
+  @classmethod
+  def request_delta(cls, last: int, new: int) -> int:
+    """The step the panda allows from one request to the next: mazda_tx_hook's rate."""
+    return (cls.STEER_DELTA_UP * cls.STEER_DELTA_FLAT_DEN + cls.STEER_DELTA_FLAT_NUM * flat_span(last, new)) // cls.STEER_DELTA_FLAT_DEN
+
+  @classmethod
+  def request_deltas(cls, last: int) -> tuple[int, int]:
+    """(up, down): the largest steps from `last` away from zero and toward it that the panda
+    allows. Every smaller step in the same direction is allowed too: a step's allowance grows
+    by at most 5/7 of a count per count."""
+    def largest(sign: int) -> int:
+      step = cls.STEER_DELTA_UP
+      while cls.request_delta(last, last + sign * (step + 1)) >= step + 1:
+        step += 1
+      return step
+    away = 1 if last >= 0 else -1
+    return largest(away), largest(-away)
+
   def __init__(self, CP):
+    # The authority-patched EPS software: its own ceiling and map tail in eps_model.py.
+    self.EPS_AUTHORITY = bool(CP.flags & MazdaFlags.AUTHORITY_EPS)
+    self.EPS_CEILING_LOOKUP = ceiling_lookup(self.EPS_AUTHORITY)
     # Use a sample window and margin to stay inside panda's fresher driver-torque envelope.
     self.STEER_DRIVER_SAMPLES = 10
     self.STEER_DRIVER_MARGIN = 2
@@ -155,6 +185,9 @@ class MazdaFlags(IntFlag):
 
   # The G46L radar's dialect bit; see G46L_RADAR_FW below.
   G46L_RADAR = 8
+
+  # Steer-to-zero software with the authority patch: the low-speed torque ceiling at every speed.
+  AUTHORITY_EPS = 64
 
   # Blind spot frame 0x477 present. 16 was the moving radar takeover until 2026-10: do not reuse
   # it, older logs carry it.
@@ -254,6 +287,13 @@ STEER_TO_ZERO_EPS_FW = {
   b'K0A1-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # CX-8 2023 (Japan)
   b'KBST-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
   b'KSD5-3210X-C-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
+  b'KSD5-3210X-Z-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
+}
+
+# KSD5-3210X-C with the authority patch, which reports revision Z (zoompilot-research
+# tools/mazda_re/eps_patch.py). Only an EPS that reports it gets the patched model.
+AUTHORITY_EPS_FW = {
+  b'KSD5-3210X-Z-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }
 
 # Platforms that ship the steer-to-zero EPS from the factory: what an unread EPS falls back to.

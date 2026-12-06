@@ -60,6 +60,19 @@ _KNEE = 4  # MAP_X index where the low-speed rows' slope falls from 1.41 to 0.28
 LIMIT_SPEED = np.array([10., 20., 30., 40., 50., 60., 80., 100., 120.])  # km/h
 LIMIT_UNITS = np.array([1724., 1724., 1552., 1379., 862., 862., 862., 862., 862.])
 
+# The authority patch (KSD5-3210X-Z-00, zoompilot-research tools/mazda_re/eps_patch.py --authority):
+# the same software with two tables changed. The limit keeps its 30 km/h value up the speed range,
+# and the rows for 50, 60 and 140 km/h reach the low-speed plateau at their 1650-count point. Every
+# row is stock up to a request of 1320, the most the stock map tells apart.
+AUTHORITY_MAP_ROWS = MAP_ROWS.copy()
+AUTHORITY_MAP_ROWS[5:8, 7:] = 1152.
+AUTHORITY_LIMIT_UNITS = np.array([1724., 1724., 1552., 1551., 1550., 1550., 1550., 1550., 1550.])
+
+# The map's bends, in requested counts: its slope falls at the first (to 0.28 below 40 km/h, 0.19
+# from 50) and the stock rows are flat past the second.
+KNEE_REQUEST = 660
+PLATEAU_REQUEST = 1320
+
 SLEW_UNITS = 169490 / 32768  # per tick, 0x56620: 933 counts/s
 FADE_TICKS = 500             # 0x5661C: 0 to 1 in 2 s
 FADE_DECAY = 65 / 32768      # 0x5661A, per tick: 2 s time constant
@@ -94,14 +107,16 @@ class _AtSpeed(NamedTuple):
 
 
 @lru_cache(maxsize=8)
-def _at(speed_kph: float) -> _AtSpeed:
-  """Everything that depends on speed alone, once per speed: a frame's calls share one."""
+def _at(speed_kph: float, authority: bool = False) -> _AtSpeed:
+  """Everything that depends on speed alone, once per speed: a frame's calls share one.
+  `authority` selects the patched software's tables, here and in every function below."""
+  rows, limits = (AUTHORITY_MAP_ROWS, AUTHORITY_LIMIT_UNITS) if authority else (MAP_ROWS, LIMIT_UNITS)
   f = float(_interp(speed_kph, MAP_SPEED, _ROW_INDEX))
   i = min(int(f), len(MAP_SPEED) - 2)
   w = f - i
-  row = tuple(float(v) for v in MAP_ROWS[i] * (1. - w) + MAP_ROWS[i + 1] * w)
+  row = tuple(float(v) for v in rows[i] * (1. - w) + rows[i + 1] * w)
   curve = tuple(v * OUT_SCALE * UNITS_TO_COUNTS for v in row)
-  limit = float(_interp(speed_kph, LIMIT_SPEED, LIMIT_UNITS)) * UNITS_TO_COUNTS
+  limit = float(_interp(speed_kph, LIMIT_SPEED, limits)) * UNITS_TO_COUNTS
   top = min(curve[-1], limit)
   first_top = next(k for k, v in enumerate(curve) if v >= top - 1e-9)
   return _AtSpeed(row, curve, limit, top, first_top)
@@ -112,26 +127,26 @@ def _map_value(x: float, row) -> float:
   return math.copysign(_interp(abs(x), _MAP_X, row), x)
 
 
-def limit_units(speed_kph: float) -> float:
-  return _at(speed_kph).limit / UNITS_TO_COUNTS
+def limit_units(speed_kph: float, authority: bool = False) -> float:
+  return _at(speed_kph, authority).limit / UNITS_TO_COUNTS
 
 
-def steady_delivered(request: float, speed_kph: float) -> float:
+def steady_delivered(request: float, speed_kph: float, authority: bool = False) -> float:
   """Settled LKAS_EFFECTIVE, in counts, for a held request with the fade complete and the friction
   term at zero."""
-  at = _at(speed_kph)
+  at = _at(speed_kph, authority)
   return _clip(_map_value(request * _REQ_TO_X, at.row) * OUT_SCALE * UNITS_TO_COUNTS, at.limit)
 
 
-def ceiling(speed_kph: float) -> float:
+def ceiling(speed_kph: float, authority: bool = False) -> float:
   """Most torque, in counts, a held request gets at this speed: the map's plateau or the limit."""
-  return _at(speed_kph).ceiling
+  return _at(speed_kph, authority).ceiling
 
 
-def linear_limit(speed_kph: float) -> float:
+def linear_limit(speed_kph: float, authority: bool = False) -> float:
   """Most torque, in counts, on the map's linear part (to its knee at 660 requested), or the
   ceiling where that is lower."""
-  at = _at(speed_kph)
+  at = _at(speed_kph, authority)
   return min(at.curve[_KNEE], at.ceiling)
 
 
@@ -140,10 +155,10 @@ def small_signal_gain(speed_kph: float) -> float:
   return _at(speed_kph).curve[1] / (_MAP_X[1] / _REQ_TO_X)
 
 
-def request_for(delivered: float, speed_kph: float) -> float:
+def request_for(delivered: float, speed_kph: float, authority: bool = False) -> float:
   """Smallest request whose settled delivery is `delivered` counts. Past the ceiling it returns the
   request that first reaches it, never more."""
-  at = _at(speed_kph)
+  at = _at(speed_kph, authority)
   n = at.first_top + 1
   x = _interp(min(abs(delivered), at.ceiling), at.curve[:n], _MAP_X[:n])
   return math.copysign(x / _REQ_TO_X, delivered)
@@ -160,9 +175,17 @@ def _speed_lookup(fn) -> tuple[tuple[float, ...], tuple[float, ...]]:
 
 
 @cache
-def ceiling_lookup() -> tuple[tuple[float, ...], tuple[float, ...]]:
+def ceiling_lookup(authority: bool = False) -> tuple[tuple[float, ...], tuple[float, ...]]:
   """(m/s, counts): the delivered ceiling by speed."""
-  return _speed_lookup(ceiling)
+  return _speed_lookup(lambda kph: ceiling(kph, authority))
+
+
+def flat_span(a: int, b: int) -> int:
+  """How many of the request counts between a and b lie between the map's knee and its plateau,
+  on either side of zero: the part of a step that moves the delivered torque least."""
+  lo, hi = min(a, b), max(a, b)
+  return (max(0, min(hi, PLATEAU_REQUEST) - max(lo, KNEE_REQUEST)) +
+          max(0, min(hi, -KNEE_REQUEST) - max(lo, -PLATEAU_REQUEST)))
 
 
 # LKAS_BLOCK reaches us up to one 12 ms 0x241 period plus receive delay after the EPS's state

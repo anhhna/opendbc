@@ -95,9 +95,9 @@ def car_interface(alpha_long=True, candidate=CAR.MAZDA_CX5_2022, car_fw=None) ->
   return CarInterface(CP, CP_SP)
 
 
-def car_controller(alpha_long=True, candidate=CAR.MAZDA_CX5_2022) -> CarController:
-  CP = car_params(candidate, alpha_long=alpha_long)
-  CP_SP = car_params_sp(CP, candidate, alpha_long=alpha_long)
+def car_controller(alpha_long=True, candidate=CAR.MAZDA_CX5_2022, car_fw=None) -> CarController:
+  CP = car_params(candidate, alpha_long=alpha_long, car_fw=car_fw)
+  CP_SP = car_params_sp(CP, candidate, alpha_long=alpha_long, car_fw=car_fw)
   assert CP.openpilotLongitudinalControl == alpha_long
   return CarController({Bus.pt: DBC_NAME}, CP, CP_SP)
 
