@@ -76,11 +76,10 @@ class CarControllerParams:
   CAM_LANEINFO_FRESH_T = 1.5   # longer than one ~2 Hz CAM_LANEINFO period
 
   # The steer-to-zero EPS engaged but refusing torque (LKAS_BLOCK without TRACK_STATE) this long at
-  # road speed, having been sent torque this recently, is a lost steering stream: the steerFaultTemporary
-  # banner. 63 h of drives: 7 such, every one beside a camera fault or a refused 0x243 burst.
+  # road speed, with torque asked for during it, is a lost steering stream: the steerFaultTemporary
+  # banner. 63 h of drives: 5 such, every one a real dropout; lateral switched off never arms it.
   STEER_REFUSED_ALERT_T = 1.0
   STEER_REFUSED_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS
-  STEER_REQUEST_RECENT_T = 2.0
 
   # The car's lane keep back on, the EPS holds LKAS_BLOCK for ~3 s whatever it is sent.
   LKAS_REARM_T = 3.0           # no lift of the block counts before this

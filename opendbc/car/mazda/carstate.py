@@ -18,7 +18,6 @@ CAM_LANEINFO_FRESH_FRAMES = int(CarControllerParams.CAM_LANEINFO_FRESH_T / DT_CT
 LKAS_REARM_FRAMES = round(CarControllerParams.LKAS_REARM_T / DT_CTRL)
 LKAS_REARM_FAULT_FRAMES = round(CarControllerParams.LKAS_REARM_FAULT_T / DT_CTRL)
 STEER_REFUSED_ALERT_FRAMES = round(CarControllerParams.STEER_REFUSED_ALERT_T / DT_CTRL)
-STEER_REQUEST_RECENT_FRAMES = round(CarControllerParams.STEER_REQUEST_RECENT_T / DT_CTRL)
 # Bus witnesses: vehicle messages whose silence means the bus is gone, not the radar, over the
 # CANParser's own ten-period validity window. {message: (signal, fresh frames)}
 MAIN_CAN_WITNESSES = {"PEDALS": ("ACC_ACTIVE", round(0.2 / DT_CTRL)), "ENGINE_DATA": ("SPEED", round(0.1 / DT_CTRL))}
@@ -57,9 +56,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # may still be watching for exactly zero requests, and a nonzero one there is a latched LKAS_FAULT.
     self.steer_startup_hold = bool(CP.flags & MazdaFlags.STEER_TO_ZERO_EPS)
     # LKAS_BLOCK with LKAS_TRACK_STATE clear is the EPS engaged but refusing torque (or faulted), not
-    # its standby: frames since it began, and frames since the EPS last saw a nonzero request.
+    # its standby: frames since it began, and whether we have tried to steer since it began.
     self.lkas_refused_frames = 0
-    self.lkas_request_idle_frames = STEER_REQUEST_RECENT_FRAMES + 1  # none sent yet
+    self.lkas_refused_ours = False
     self.steer_refused_alert = False
     # Our 0x243 frames the panda refused since the last cycle, reported back on the can stream
     # with src 192 (bus 0 + 0xC0). Zero-torque refusals while disengaged are not counted.
@@ -154,13 +153,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     if steer_rate_received and not self.lkas_blocked:
       self.steer_startup_hold = False
 
-    self.lkas_request_idle_frames = 0 if lkas_request != 0 else self.lkas_request_idle_frames + 1
     refused = self.lkas_blocked and not self.lkas_track_state and not self.lkas_setting_invalid
     self.lkas_refused_frames = self.lkas_refused_frames + 1 if refused else 0
-    # Set once the refusal is ours to report (we are steering, at road speed); held while it lasts.
+    # Ours only if torque was asked for during the refusal: the EPS echoing a nonzero request, or the
+    # panda refusing one. Lateral turned off leaves the same block with nothing but zeros behind it.
+    self.lkas_refused_ours = refused and (self.lkas_refused_ours or lkas_request != 0 or self.lkas_rejected > 0)
+    # Armed at road speed, then held while the refusal lasts.
     self.steer_refused_alert = refused and (self.steer_refused_alert or (
-      self.lkas_refused_frames >= STEER_REFUSED_ALERT_FRAMES and
-      self.lkas_request_idle_frames <= STEER_REQUEST_RECENT_FRAMES and
+      self.lkas_refused_frames >= STEER_REFUSED_ALERT_FRAMES and self.lkas_refused_ours and
       v_ego_raw >= CarControllerParams.STEER_REFUSED_ALERT_MIN_SPEED))
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:

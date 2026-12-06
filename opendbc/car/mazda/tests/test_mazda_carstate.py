@@ -663,11 +663,22 @@ class TestRefusalAlert:
     ret = self.hold(rig, 600, request=0)
     assert not ret.steerFaultTemporary
 
-  def test_a_request_that_stopped_recently_still_counts(self):
-    # our frames refused, the EPS sees the camera's zero request: routes 00000116, 00000148
+  def test_lateral_switched_off_before_the_block_never_alerts(self):
+    # route 00000171 seg 13, 00000183 segs 3 and 8: lateral off at speed, then the EPS's block with
+    # only zeros behind it. The request before the block is not ours to report.
     rig = SteerRateRig()
-    self.hold(rig, 50)
-    ret = self.hold(rig, 200, request=0)
+    for _ in range(100):
+      rig.step(600, 600, 0)
+    ret = self.hold(rig, 600, request=0)
+    assert not ret.steerFaultTemporary
+
+  def test_a_request_the_panda_refused_counts(self):
+    # routes 00000116, 00000148: our frames refused, the EPS sees zeros; the rejection report says we tried
+    rig = SteerRateRig()
+    refused = (0x243, TestRejectionReport.lkas(312), 192)
+    ret = None
+    for _ in range(STEER_REFUSED_ALERT_FRAMES + 5):
+      ret = rig.step(0, 0, 1, track_state=0, extra=(refused,))
     assert ret.steerFaultTemporary
 
   def test_lane_keep_setting_off_never_alerts(self):
