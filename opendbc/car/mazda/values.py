@@ -55,6 +55,14 @@ class CarControllerParams:
   # torque controller's kp ends it on the fitted plant (docs/zoompilot/mazda-lateral.md, "Crawl");
   # below 2 m/s it gives back gain, or the wheel stays stuck short of a parking-speed target.
   LOW_SPEED_KP_SCALE_LOOKUP = ([2., 3., 7.5], [0.6, 0.4, 1.])  # m/s, factor
+  # The wheel-stop prediction's plant (WheelStopModel in opendbc/sunnypilot/car/lateral_tune.py),
+  # fitted on the CX-5 2022 behind KSD5-3210X-C and used behind every steer-to-zero EPS: the slew
+  # is the firmware's, the spring each car's own tune. docs/zoompilot/mazda-lateral.md,
+  # "Stopping the wheel on target".
+  WHEEL_STOP_DAMPING_LOOKUP = ([0.75, 1.6], [4.5, 2.5])  # m/s, delivered counts per deg/s of wheel rate
+  WHEEL_STOP_LAG = 0.1                                   # s: the firmware answers a reversal in 12 to 40 ms; the rest is the loop
+  WHEEL_STOP_SPRING_MIN = 3.5                            # delivered counts per deg: tyre scrub, what is left at a crawl
+  WHEEL_STOP_SPEED_FADE = ([3., 4.5], [1., 0.])          # m/s, factor: above it the tunes' own damping does as well or better
   # The delivered ceiling by speed: the map's plateau, then the speed limit (1117 counts to 30 km/h,
   # 995 at 40, 622 from 50). controlsd sees saturation there. Legacy firmware shares the tune and
   # adds only the 45 kph floor.
